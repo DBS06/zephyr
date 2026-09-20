@@ -27,6 +27,7 @@
 #if defined(CONFIG_NET_ETHERNET_8021X)
 #include <zephyr/net/ethernet_8021x.h>
 #endif
+#include <zephyr/net/ethernet_ptp.h>
 #include <zephyr/net/ptp_time.h>
 #include <zephyr/net/virtual.h>
 #include <zephyr/random/random.h>
@@ -241,6 +242,7 @@ enum ethernet_config_type {
 	ETHERNET_CONFIG_TYPE_EXTRA_TX_PKT_HEADROOM,
 	ETHERNET_CONFIG_TYPE_STP_PORT_STATE,
 	ETHERNET_CONFIG_TYPE_FDB_FLUSH,
+	ETHERNET_CONFIG_TYPE_PTP,
 };
 
 enum ethernet_qav_param_type {
@@ -568,6 +570,7 @@ struct ethernet_config {
 		uint16_t extra_tx_pkt_headroom;
 
 		enum ethernet_stp_port_state stp_port_state;
+		struct ethernet_ptp_config ptp;
 	} /**< Value for the selected Ethernet configuration type */;
 };
 
