@@ -161,6 +161,19 @@ menuconfig PTP_CLOCK_STM32_HAL
 
 if PTP_CLOCK_STM32_HAL
 
+DT_STM32_PTP_CAPTURE_TIMER_PROP := st,capture-timer
+
+config PTP_CLOCK_STM32_HAL_CAPTURE
+	bool "STM32 hardware timestamp input capture"
+	default y
+	depends on PRECISION_CLOCK_CAPTURE && SOC_STM32H563XX && !SMP
+	depends on $(dt_compat_any_has_prop,$(DT_COMPAT_SNPS_DWMAC_PTP_CLOCK),$(DT_STM32_PTP_CAPTURE_TIMER_PROP))
+	select RESET
+	help
+	  Route TIM2 channel 1 edges through TIM2_TRGO to the Ethernet MAC
+	  auxiliary timestamp FIFO. The PTP clock's st,capture-timer property
+	  reserves TIM2. Delivery uses the normal Ethernet interrupt.
+
 config PTP_CLOCK_STM32_HAL_OUTPUT
 	bool "STM32 flexible scheduled clock output"
 	depends on PRECISION_CLOCK_OUTPUT

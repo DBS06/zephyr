@@ -76,6 +76,16 @@ static void eth_isr(const struct device *dev)
 	struct eth_stm32_hal_dev_data *dev_data = dev->data;
 	ETH_HandleTypeDef *heth = &dev_data->heth;
 
+#ifdef CONFIG_PTP_CLOCK_STM32_HAL_CAPTURE
+	/* MACISR has read-to-clear error flags needed by the HAL. Use the read-only
+	 * MAC interrupt summary and let capture check the timestamp status directly.
+	 */
+	if (dev_data->ptp_clock != NULL && (heth->Instance->DMAISR & ETH_DMAISR_MACIS) != 0U &&
+	    (heth->Instance->MACIER & ETH_MACIER_TSIE) != 0U) {
+		eth_stm32_ptp_capture_isr(dev_data->ptp_clock, heth->Instance);
+	}
+#endif
+
 	HAL_ETH_IRQHandler(heth);
 }
 

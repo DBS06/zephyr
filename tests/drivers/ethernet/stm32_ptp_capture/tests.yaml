@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+
+common:
+  tags:
+    - drivers
+    - ethernet
+    - ptp
+  depends_on: ptp_clock
+  platform_allow: nucleo_h563zi
+  integration_platforms:
+    - nucleo_h563zi
+tests:
+  drivers.ethernet.stm32_ptp_capture: {}
+  drivers.ethernet.stm32_ptp_capture.pm:
+    extra_configs:
+      - CONFIG_PM=y

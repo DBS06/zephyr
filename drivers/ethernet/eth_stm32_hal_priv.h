@@ -192,4 +192,8 @@ void eth_stm32_mcast_filter(const struct device *dev,
 const struct device *eth_stm32_get_ptp_clock(const struct device *dev, struct net_if *iface);
 #endif /* CONFIG_PTP_CLOCK_STM32_HAL */
 
+#ifdef CONFIG_PTP_CLOCK_STM32_HAL_CAPTURE
+void eth_stm32_ptp_capture_isr(const struct device *ptp_clock, ETH_TypeDef *eth);
+#endif
+
 #endif /* ZEPHYR_DRIVERS_ETHERNET_ETH_STM32_HAL_PRIV_H_ */

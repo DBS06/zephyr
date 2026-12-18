@@ -20,6 +20,13 @@
 #include "eth_stm32_hal_priv.h"
 #include "eth_stm32_hal_ptp_output.h"
 
+#ifdef CONFIG_PTP_CLOCK_STM32_HAL_CAPTURE
+#include <zephyr/drivers/reset.h>
+#include <zephyr/pm/policy.h>
+#include <stm32_ll_tim.h>
+#include "eth_stm32_hal_ptp_capture.h"
+#endif
+
 #define DT_DRV_COMPAT snps_dwmac_ptp_clock
 
 LOG_MODULE_REGISTER(eth_stm32_hal_ptp, CONFIG_ETHERNET_LOG_LEVEL);
@@ -31,6 +38,11 @@ struct ptp_clock_stm32_config {
 	const struct device *eth_dev;
 #if PTP_CLOCK_STM32_PINCTRL_ENABLED
 	const struct pinctrl_dev_config *pincfg;
+#endif
+#ifdef CONFIG_PTP_CLOCK_STM32_HAL_CAPTURE
+	TIM_TypeDef *capture_timer;
+	struct stm32_pclken capture_pclken[2];
+	struct reset_dt_spec capture_reset;
 #endif
 };
 
@@ -85,8 +97,11 @@ enum ptp_clock_stm32_output_state {
 	/* Rearm or cleanup failed; output_fault_error is surfaced to callers. */
 	PTP_CLOCK_STM32_OUTPUT_FAULTED,
 };
+#endif /* ETH_STM32_HAS_FLEX_PPS */
 
+#if ETH_STM32_HAS_FLEX_PPS || defined(CONFIG_PTP_CLOCK_STM32_HAL_CAPTURE)
 struct ptp_clock_stm32_data {
+#if ETH_STM32_HAS_FLEX_PPS
 	struct k_mutex output_lifecycle_lock;
 	struct k_mutex output_lock;
 	enum ptp_clock_stm32_output_state output_state;
@@ -106,6 +121,12 @@ struct ptp_clock_stm32_data {
 	uint32_t output_max_rate_pct;
 	precision_time_t output_effective_width_ns;
 	struct eth_stm32_ptp_output_rearm_timing output_rearm_timing;
+#endif
+#endif /* ETH_STM32_HAS_FLEX_PPS */
+#ifdef CONFIG_PTP_CLOCK_STM32_HAL_CAPTURE
+	struct k_mutex capture_lock;
+	struct eth_stm32_ptp_capture_state capture;
+	struct precision_clock_capture_caps capture_caps;
 #endif
 };
 #endif
@@ -1138,6 +1159,310 @@ static int ptp_clock_stm32_output_get_status(const struct device *dev, uint32_t 
 	return ret;
 }
 #endif /* ETH_STM32_HAS_FLEX_PPS */
+
+#ifdef CONFIG_PTP_CLOCK_STM32_HAL_CAPTURE
+#define ETH_STM32_CAPTURE_FIFO_DEPTH 4U
+#define ETH_STM32_CAPTURE_FLUSH_US   1000U
+#define ETH_STM32_CAPTURE_INPUTS                                                                   \
+	(ETH_MACACR_ATSEN0 | ETH_MACACR_ATSEN1 | ETH_MACACR_ATSEN2 | ETH_MACACR_ATSEN3)
+
+static void ptp_clock_stm32_capture_init(const struct device *dev, ETH_HandleTypeDef *heth,
+					 uint32_t ptp_clk_rate)
+{
+	static const struct precision_clock_capture_channel_caps channel = {
+		.flags = PRECISION_CLOCK_CAPTURE_RISING_EDGE |
+			 PRECISION_CLOCK_CAPTURE_FALLING_EDGE |
+			 PRECISION_CLOCK_CAPTURE_CONTINUOUS |
+			 PRECISION_CLOCK_CAPTURE_SINGLE_SHOT |
+			 PRECISION_CLOCK_CAPTURE_CAP_ISR |
+			 PRECISION_CLOCK_CAPTURE_CAP_LOSS_DETECTION,
+		.resolution_ns = NSEC_PER_SEC / CONFIG_ETH_STM32_HAL_PTP_CLOCK_SRC_HZ,
+	};
+	const struct ptp_clock_stm32_config *cfg = dev->config;
+	struct ptp_clock_stm32_data *data = dev->data;
+
+	if (cfg->capture_timer == NULL || CONFIG_ETH_STM32_HAL_PTP_CLOCK_SRC_HZ > ptp_clk_rate ||
+	    FIELD_GET(ETH_MACHWF2R_AUXSNAPNUM_Msk, heth->Instance->MACHWF2R) == 0U) {
+		return;
+	}
+
+	k_mutex_init(&data->capture_lock);
+	data->capture_caps.channels = &channel;
+	data->capture_caps.channel_count = 1U;
+}
+
+static int ptp_clock_stm32_capture_get_caps(const struct device *dev,
+					    struct precision_clock_capture_caps *caps)
+{
+	const struct ptp_clock_stm32_data *data = dev->data;
+
+	if (caps == NULL) {
+		return -EINVAL;
+	}
+
+	*caps = data->capture_caps;
+	return 0;
+}
+
+/* Keep read-to-clear mode (ES0565 section 2.22.6). Only a separate Tx
+ * timestamp interrupt requires reading the Tx seconds register.
+ */
+static uint32_t ptp_clock_stm32_capture_status(ETH_TypeDef *eth)
+{
+	uint32_t status = eth->MACTSSR;
+
+	if ((status & ETH_MACTSSR_TXTSSIS) != 0U) {
+		(void)eth->MACTTSSSR;
+	}
+
+	return status;
+}
+
+/* All auxiliary inputs and TSIE are off while resetting the shared FIFO. */
+static int ptp_clock_stm32_capture_flush(ETH_TypeDef *eth)
+{
+	eth->MACACR |= ETH_MACACR_ATSFC;
+	for (uint32_t us = 0U; us < ETH_STM32_CAPTURE_FLUSH_US; us++) {
+		if ((eth->MACACR & ETH_MACACR_ATSFC) == 0U) {
+			(void)ptp_clock_stm32_capture_status(eth);
+			return 0;
+		}
+		k_busy_wait(1U);
+	}
+
+	return -ETIMEDOUT;
+}
+
+static int ptp_clock_stm32_capture_prepare_timer(const struct ptp_clock_stm32_config *cfg,
+						 uint32_t flags)
+{
+	const struct device *clk = DEVICE_DT_GET(STM32_CLOCK_CONTROL_NODE);
+	clock_control_subsys_t source = (clock_control_subsys_t)&cfg->capture_pclken[1];
+	TIM_TypeDef *timer = cfg->capture_timer;
+	uint32_t tim_clk;
+	uint32_t ticks;
+	uint32_t polarity;
+	int ret;
+
+	ret = clock_control_configure(clk, source, NULL);
+	if (ret != 0) {
+		return ret;
+	}
+	ret = clock_control_get_rate(clk, source, &tim_clk);
+	if (ret != 0) {
+		return ret;
+	}
+	ticks = DIV_ROUND_UP(tim_clk, USEC_PER_SEC);
+	if (ticks < 2U) {
+		return -ERANGE;
+	}
+	if (!device_is_ready(cfg->capture_reset.dev)) {
+		return -ENODEV;
+	}
+	ret = reset_line_toggle_dt(&cfg->capture_reset);
+	if (ret != 0) {
+		return ret;
+	}
+
+	/* Reset selects GPIO for TI1 and leaves the slave trigger disabled.
+	 * Each edge starts a ~1 us CNT_EN pulse on TRGO (RM0481 Rev 5, Table 715).
+	 * Overflow stops the timer and rearms it independently of API single-shot.
+	 */
+	polarity = (flags & PRECISION_CLOCK_CAPTURE_FALLING_EDGE) != 0U
+			   ? LL_TIM_IC_POLARITY_FALLING
+			   : LL_TIM_IC_POLARITY_RISING;
+	LL_TIM_IC_Config(timer, LL_TIM_CHANNEL_CH1,
+			 LL_TIM_ACTIVEINPUT_DIRECTTI | LL_TIM_IC_FILTER_FDIV1 | LL_TIM_ICPSC_DIV1 |
+				 polarity);
+	LL_TIM_SetTriggerInput(timer, LL_TIM_TS_TI1FP1);
+	LL_TIM_SetOnePulseMode(timer, LL_TIM_ONEPULSEMODE_SINGLE);
+	LL_TIM_SetTriggerOutput(timer, LL_TIM_TRGO_ENABLE);
+	LL_TIM_SetPrescaler(timer, 0U);
+	LL_TIM_SetCounter(timer, 0U);
+	LL_TIM_SetAutoReload(timer, ticks - 1U);
+	LL_TIM_GenerateEvent_UPDATE(timer);
+	timer->SR = 0U;
+
+	return 0;
+}
+
+static int ptp_clock_stm32_capture_start(const struct device *dev, uint32_t channel,
+					 const struct precision_clock_capture_config *config)
+{
+	const struct ptp_clock_stm32_config *cfg = dev->config;
+	struct ptp_clock_stm32_data *data = dev->data;
+	struct eth_stm32_hal_dev_data *eth_data = cfg->eth_dev->data;
+	ETH_TypeDef *eth = eth_data->heth.Instance;
+	const struct device *clk = DEVICE_DT_GET(STM32_CLOCK_CONTROL_NODE);
+	clock_control_subsys_t gate = (clock_control_subsys_t)&cfg->capture_pclken[0];
+	unsigned int key;
+	int ret;
+
+	if (config == NULL) {
+		return -EINVAL;
+	}
+	if (channel >= data->capture_caps.channel_count) {
+		return -ENOTSUP;
+	}
+
+	k_mutex_lock(&data->capture_lock, K_FOREVER);
+	/* FlexPPS uses output-only target mode, not the FIFO or TSIE. */
+	if (data->capture.owned || (eth->MACACR & ETH_STM32_CAPTURE_INPUTS) != 0U ||
+	    (eth->MACIER & ETH_MACIER_TSIE) != 0U) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!device_is_ready(clk)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	ret = clock_control_on(clk, gate);
+	if (ret != 0) {
+		goto out;
+	}
+	ret = ptp_clock_stm32_capture_prepare_timer(cfg, config->flags);
+	if (ret == 0) {
+		ret = ptp_clock_stm32_capture_flush(eth);
+	}
+	if (ret != 0) {
+		int err = clock_control_off(clk, gate);
+
+		if (err != 0) {
+			LOG_ERR("Failed to disable capture timer clock: %d", err);
+		}
+		goto out;
+	}
+
+	/* TIM2 cannot detect edges in STOP. Hold the constraint only while armed. */
+	pm_policy_state_lock_get(PM_STATE_SUSPEND_TO_IDLE, PM_ALL_SUBSTATES);
+
+	/* No fallible work after installing the callback. Arm the source last. */
+	key = irq_lock();
+	data->capture = (struct eth_stm32_ptp_capture_state){
+		.config = *config,
+		.owned = true,
+		.armed = true,
+	};
+	eth->MACIER |= ETH_MACIER_TSIE;
+	eth->MACACR |= ETH_MACACR_ATSEN0;
+	LL_TIM_SetSlaveMode(cfg->capture_timer, LL_TIM_SLAVEMODE_TRIGGER);
+	irq_unlock(key);
+
+out:
+	k_mutex_unlock(&data->capture_lock);
+	return ret;
+}
+
+static void ptp_clock_stm32_capture_disable(ETH_TypeDef *eth, TIM_TypeDef *timer)
+{
+	eth->MACIER &= ~ETH_MACIER_TSIE;
+	eth->MACACR &= ~ETH_MACACR_ATSEN0;
+	LL_TIM_SetSlaveMode(timer, LL_TIM_SLAVEMODE_DISABLED);
+	LL_TIM_DisableCounter(timer);
+	pm_policy_state_lock_put(PM_STATE_SUSPEND_TO_IDLE, PM_ALL_SUBSTATES);
+}
+
+void eth_stm32_ptp_capture_isr(const struct device *ptp_clock, ETH_TypeDef *eth)
+{
+	const struct ptp_clock_stm32_config *cfg = ptp_clock->config;
+	struct ptp_clock_stm32_data *data = ptp_clock->data;
+	struct eth_stm32_ptp_capture_state *state = &data->capture;
+	uint32_t status;
+	uint32_t count;
+
+	if (!state->armed) {
+		return;
+	}
+
+	/* Reading MACTSSR clears AUXTSTRIG. Drain only the initial FIFO level
+	 * so arrivals during callbacks retain their own interrupt indication.
+	 */
+	status = ptp_clock_stm32_capture_status(eth);
+	if ((status & ETH_MACTSSR_ATSSTM) != 0U) {
+		eth_stm32_ptp_capture_loss(state);
+	}
+	count = MIN(FIELD_GET(ETH_MACTSSR_ATSNS_Msk, status), ETH_STM32_CAPTURE_FIFO_DEPTH);
+	for (uint32_t i = 0U; i < count && state->armed; i++) {
+		/* Reading auxiliary seconds pops this entry. AUX0 is the only source. */
+		uint32_t nsec = eth->MACATSNR & ETH_MACATSNR_AUXTSLO_Msk;
+		uint32_t sec = eth->MACATSSR;
+
+		if (nsec < NSEC_PER_SEC &&
+		    (state->config.flags & PRECISION_CLOCK_CAPTURE_SINGLE_SHOT) != 0U) {
+			ptp_clock_stm32_capture_disable(eth, cfg->capture_timer);
+		}
+		eth_stm32_ptp_capture_publish(state, sec, nsec);
+	}
+}
+
+static int ptp_clock_stm32_capture_stop(const struct device *dev, uint32_t channel)
+{
+	const struct ptp_clock_stm32_config *cfg = dev->config;
+	struct ptp_clock_stm32_data *data = dev->data;
+	struct eth_stm32_hal_dev_data *eth_data = cfg->eth_dev->data;
+	ETH_TypeDef *eth = eth_data->heth.Instance;
+	unsigned int key;
+	int ret = 0;
+
+	if (channel >= data->capture_caps.channel_count) {
+		return -ENOTSUP;
+	}
+
+	k_mutex_lock(&data->capture_lock, K_FOREVER);
+	if (!data->capture.owned) {
+		goto out;
+	}
+
+	/* On UP a thread cannot run while the normal Ethernet ISR is still
+	 * using the callback context. Exclude new delivery without masking DMA.
+	 */
+	key = irq_lock();
+	if (data->capture.armed) {
+		data->capture.armed = false;
+		ptp_clock_stm32_capture_disable(eth, cfg->capture_timer);
+	}
+	irq_unlock(key);
+
+	ret = ptp_clock_stm32_capture_flush(eth);
+	if (ret != 0) {
+		goto out;
+	}
+	ret = clock_control_off(DEVICE_DT_GET(STM32_CLOCK_CONTROL_NODE),
+				(clock_control_subsys_t)&cfg->capture_pclken[0]);
+	if (ret == 0) {
+		key = irq_lock();
+		data->capture = (struct eth_stm32_ptp_capture_state){0};
+		irq_unlock(key);
+	}
+
+out:
+	k_mutex_unlock(&data->capture_lock);
+	return ret;
+}
+
+static int ptp_clock_stm32_capture_get_latest(const struct device *dev, uint32_t channel,
+					      struct precision_clock_capture_sample *sample)
+{
+	const struct ptp_clock_stm32_data *data = dev->data;
+
+	if (sample == NULL) {
+		return -EINVAL;
+	}
+	if (channel >= data->capture_caps.channel_count) {
+		return -ENOTSUP;
+	}
+
+	return eth_stm32_ptp_capture_latest(&data->capture, sample);
+}
+
+static const struct precision_clock_capture_provider ptp_clock_stm32_capture_provider = {
+	.get_caps = ptp_clock_stm32_capture_get_caps,
+	.start = ptp_clock_stm32_capture_start,
+	.stop = ptp_clock_stm32_capture_stop,
+	.get_latest = ptp_clock_stm32_capture_get_latest,
+};
+#endif /* CONFIG_PTP_CLOCK_STM32_HAL_CAPTURE */
+
 static void eth_stm32_ptp_enable_timestamping(ETH_HandleTypeDef *heth)
 {
 	/* Mask the Timestamp Trigger interrupt and enable timestamping */
@@ -1225,6 +1550,9 @@ static DEVICE_API(ptp_clock, api) = {
 #if ETH_STM32_HAS_FLEX_PPS
 	.output = &ptp_clock_stm32_output_provider,
 #endif
+#ifdef CONFIG_PTP_CLOCK_STM32_HAL_CAPTURE
+	.capture = &ptp_clock_stm32_capture_provider,
+#endif
 };
 
 BUILD_ASSERT(NSEC_PER_SEC % CONFIG_ETH_STM32_HAL_PTP_CLOCK_SRC_HZ == 0,
@@ -1304,6 +1632,9 @@ static int ptp_stm32_init(const struct device *dev)
 #if ETH_STM32_HAS_FLEX_PPS
 	ptp_clock_stm32_output_init(dev, heth, ptp_clk_rate);
 #endif
+#ifdef CONFIG_PTP_CLOCK_STM32_HAL_CAPTURE
+	ptp_clock_stm32_capture_init(dev, heth, ptp_clk_rate);
+#endif
 
 	/* Set PTP Configuration done */
 	heth->IsPtpConfigured = ETH_STM32_PTP_CONFIGURED;
@@ -1311,7 +1642,7 @@ static int ptp_stm32_init(const struct device *dev)
 	return 0;
 }
 
-#if ETH_STM32_HAS_FLEX_PPS
+#if ETH_STM32_HAS_FLEX_PPS || defined(CONFIG_PTP_CLOCK_STM32_HAL_CAPTURE)
 #define PTP_CLOCK_STM32_DATA_DEFINE(n) static struct ptp_clock_stm32_data ptp_clock_stm32_data_##n;
 #define PTP_CLOCK_STM32_DATA_GET(n)    &ptp_clock_stm32_data_##n
 #else
@@ -1330,10 +1661,46 @@ static int ptp_stm32_init(const struct device *dev)
 #define PTP_CLOCK_STM32_PINCTRL_CONFIG(n)
 #endif
 
+#ifdef CONFIG_PTP_CLOCK_STM32_HAL_CAPTURE
+#define PTP_CLOCK_STM32_CAPTURE_TIMER(n) DT_INST_PHANDLE(n, st_capture_timer)
+
+#define PTP_CLOCK_STM32_CAPTURE_CHECKS(n, timer)                                                   \
+	BUILD_ASSERT(DT_SAME_NODE(timer, DT_NODELABEL(timers2)) && DT_NODE_HAS_STATUS_OKAY(timer), \
+		     "STM32H563 capture requires enabled TIM2");                                   \
+	BUILD_ASSERT(DT_CHILD_NUM_STATUS_OKAY(timer) == 0, "PTP capture requires exclusive TIM2"); \
+	BUILD_ASSERT(DT_NUM_CLOCKS(timer) == 2, "TIM2 needs gate and source clocks");              \
+	BUILD_ASSERT(DT_PROP(timer, st_countermode) == LL_TIM_COUNTERMODE_UP &&                    \
+			     DT_PROP(timer, st_prescaler) == 0,                                    \
+		     "TIM2 must count up without prescaling");                                     \
+	BUILD_ASSERT(DT_ENUM_HAS_VALUE(timer, st_mastermode, enable) &&                            \
+			     DT_ENUM_HAS_VALUE(timer, st_slavemode, trigger) &&                    \
+			     DT_ENUM_HAS_VALUE(timer, st_trigger_selection, ti1fp1),               \
+		     "TIM2 must route TI1FP1 through trigger mode to CNT_EN TRGO");                \
+	BUILD_ASSERT(DT_INST_PINCTRL_HAS_NAME(n, default) && DT_INST_NODE_HAS_PROP(n, pinctrl_0),  \
+		     "PTP capture requires a default pinctrl state");
+
+#define PTP_CLOCK_STM32_CAPTURE_VALIDATE(n)                                                        \
+	IF_ENABLED(DT_INST_NODE_HAS_PROP(n, st_capture_timer),                                     \
+		   (PTP_CLOCK_STM32_CAPTURE_CHECKS(n, PTP_CLOCK_STM32_CAPTURE_TIMER(n))))
+
+#define PTP_CLOCK_STM32_CAPTURE_CONFIG(n)                                                          \
+	IF_ENABLED(DT_INST_NODE_HAS_PROP(n, st_capture_timer),                                     \
+		   (.capture_timer = (TIM_TypeDef *)DT_REG_ADDR(PTP_CLOCK_STM32_CAPTURE_TIMER(n)), \
+		    .capture_pclken = STM32_DT_CLOCKS(PTP_CLOCK_STM32_CAPTURE_TIMER(n)),           \
+		    .capture_reset = RESET_DT_SPEC_GET(PTP_CLOCK_STM32_CAPTURE_TIMER(n)),))
+#else
+#define PTP_CLOCK_STM32_CAPTURE_VALIDATE(n)
+#define PTP_CLOCK_STM32_CAPTURE_CONFIG(n)
+#endif
+
 #define PTP_CLOCK_STM32_INIT(n)                                                                    \
 	PTP_CLOCK_STM32_PINCTRL_DEFINE(n)                                                          \
+	PTP_CLOCK_STM32_CAPTURE_VALIDATE(n)                                                        \
 	static const struct ptp_clock_stm32_config ptp_clock_stm32_config_##n = {                  \
-		.eth_dev = DEVICE_DT_GET(DT_INST_PARENT(n)), PTP_CLOCK_STM32_PINCTRL_CONFIG(n)};   \
+		.eth_dev = DEVICE_DT_GET(DT_INST_PARENT(n)),                                       \
+		PTP_CLOCK_STM32_PINCTRL_CONFIG(n)                                                  \
+		PTP_CLOCK_STM32_CAPTURE_CONFIG(n)                                                  \
+	};                                                                                         \
 	PTP_CLOCK_STM32_DATA_DEFINE(n)                                                             \
 	DEVICE_DT_INST_DEFINE(n, ptp_stm32_init, NULL, PTP_CLOCK_STM32_DATA_GET(n),                \
 			      &ptp_clock_stm32_config_##n, POST_KERNEL,                            \
