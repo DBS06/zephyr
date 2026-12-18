@@ -1,0 +1,28 @@
+/*
+ * SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/ {
+	zephyr,user {
+		pps-input-channel = <0>;
+	};
+};
+
+&tim2_ch1_pa0 {
+	bias-pull-down;
+};
+
+&timers2 {
+	status = "okay";
+	st,prescaler = <0>;
+	st,mastermode = "ENABLE";
+	st,slavemode = "trigger";
+	st,trigger-selection = "TI1FP1";
+};
+
+&ptp_clock {
+	st,capture-timer = <&timers2>;
+	pinctrl-0 = <&tim2_ch1_pa0>;
+	pinctrl-names = "default";
+};

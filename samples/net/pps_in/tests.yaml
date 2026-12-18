@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright The Zephyr Project Contributors
+# SPDX-License-Identifier: Apache-2.0
+
+sample:
+  name: PTP PPS input
+  description: Timestamp external PPS edges with the Ethernet PTP hardware clock
+common:
+  build_only: true
+  depends_on:
+    - eth
+    - ptp_clock
+  tags:
+    - net
+    - ptp
+    - timing
+    - precision_timing
+tests:
+  sample.net.pps_in:
+    platform_allow:
+      - nucleo_h563zi
+    integration_platforms:
+      - nucleo_h563zi
