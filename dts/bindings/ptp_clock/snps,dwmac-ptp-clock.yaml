@@ -7,3 +7,13 @@ compatible: "snps,dwmac-ptp-clock"
 include:
   - name: base.yaml
   - name: pinctrl-device.yaml
+
+properties:
+  st,capture-timer:
+    type: phandle
+    description: |
+      Reserve an entire STM32 timer to route external edges to the MAC's
+      auxiliary timestamp input. On STM32H563 this must be TIM2, configured
+      for up-counting with prescaler 0, master mode ENABLE, slave mode
+      trigger and trigger selection TI1FP1. Disable all timer children and
+      put the TIM2_CH1 input pin in this clock's default pinctrl state.
