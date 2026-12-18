@@ -9,6 +9,7 @@
 #include <limits.h>
 
 #include <zephyr/drivers/ptp_clock.h>
+#include <zephyr/precision_timing/precision_clock_capture.h>
 #include <zephyr/precision_timing/precision_clock_output.h>
 #include <zephyr/precision_timing/precision_clock_ptp.h>
 #include <zephyr/sys/clock.h>
@@ -175,6 +176,88 @@ static int precision_clock_ptp_output_get_status(const struct precision_clock *p
 }
 #endif /* CONFIG_PRECISION_CLOCK_OUTPUT */
 
+#ifdef CONFIG_PRECISION_CLOCK_CAPTURE
+static bool precision_clock_ptp_capture_valid(const struct precision_clock_ptp_adapter *adapter)
+{
+	return adapter != NULL && adapter->dev != NULL && DEVICE_API_IS(ptp_clock, adapter->dev);
+}
+
+static int precision_clock_ptp_capture_get_caps(const struct precision_clock *precision_clk,
+						struct precision_clock_capture_caps *caps)
+{
+	const struct precision_clock_ptp_adapter *adapter = precision_clk->data;
+	const struct precision_clock_capture_provider *provider;
+
+	if (!precision_clock_ptp_capture_valid(adapter) || caps == NULL) {
+		return -EINVAL;
+	}
+
+	provider = ptp_api(precision_clk)->capture;
+	if (provider == NULL || provider->get_caps == NULL) {
+		return -ENOTSUP;
+	}
+
+	return provider->get_caps(adapter->dev, caps);
+}
+
+static int precision_clock_ptp_capture_start(const struct precision_clock *precision_clk,
+					    uint32_t channel,
+					    const struct precision_clock_capture_config *config)
+{
+	const struct precision_clock_ptp_adapter *adapter = precision_clk->data;
+	const struct precision_clock_capture_provider *provider;
+
+	if (!precision_clock_ptp_capture_valid(adapter) || config == NULL) {
+		return -EINVAL;
+	}
+
+	provider = ptp_api(precision_clk)->capture;
+	if (provider == NULL || provider->get_caps == NULL || provider->start == NULL ||
+	    provider->stop == NULL || provider->get_latest == NULL) {
+		return -ENOTSUP;
+	}
+
+	return provider->start(adapter->dev, channel, config);
+}
+
+static int precision_clock_ptp_capture_stop(const struct precision_clock *precision_clk,
+					    uint32_t channel)
+{
+	const struct precision_clock_ptp_adapter *adapter = precision_clk->data;
+	const struct precision_clock_capture_provider *provider;
+
+	if (!precision_clock_ptp_capture_valid(adapter)) {
+		return -EINVAL;
+	}
+
+	provider = ptp_api(precision_clk)->capture;
+	if (provider == NULL || provider->stop == NULL) {
+		return -ENOTSUP;
+	}
+
+	return provider->stop(adapter->dev, channel);
+}
+
+static int precision_clock_ptp_capture_get_latest(const struct precision_clock *precision_clk,
+						  uint32_t channel,
+						  struct precision_clock_capture_sample *sample)
+{
+	const struct precision_clock_ptp_adapter *adapter = precision_clk->data;
+	const struct precision_clock_capture_provider *provider;
+
+	if (!precision_clock_ptp_capture_valid(adapter) || sample == NULL) {
+		return -EINVAL;
+	}
+
+	provider = ptp_api(precision_clk)->capture;
+	if (provider == NULL || provider->get_latest == NULL) {
+		return -ENOTSUP;
+	}
+
+	return provider->get_latest(adapter->dev, channel, sample);
+}
+#endif /* CONFIG_PRECISION_CLOCK_CAPTURE */
+
 static const struct precision_clock_api precision_clock_ptp_api = {
 	.read = precision_clock_ptp_read,
 	.set = precision_clock_ptp_set,
@@ -186,6 +269,12 @@ static const struct precision_clock_api precision_clock_ptp_api = {
 	.output_stop = precision_clock_ptp_output_stop,
 	.output_get_status = precision_clock_ptp_output_get_status,
 #endif /* CONFIG_PRECISION_CLOCK_OUTPUT */
+#ifdef CONFIG_PRECISION_CLOCK_CAPTURE
+	.capture_get_caps = precision_clock_ptp_capture_get_caps,
+	.capture_start = precision_clock_ptp_capture_start,
+	.capture_stop = precision_clock_ptp_capture_stop,
+	.capture_get_latest = precision_clock_ptp_capture_get_latest,
+#endif /* CONFIG_PRECISION_CLOCK_CAPTURE */
 };
 
 void precision_clock_ptp_init(struct precision_clock_ptp_adapter *adapter,

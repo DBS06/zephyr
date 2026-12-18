@@ -31,6 +31,9 @@ extern "C" {
  */
 
 struct precision_clock;
+struct precision_clock_capture_caps;
+struct precision_clock_capture_config;
+struct precision_clock_capture_sample;
 struct precision_clock_output_caps;
 struct precision_clock_output_config;
 struct precision_clock_output_status;
@@ -44,8 +47,8 @@ struct precision_clock_output_status;
 /**
  * @brief Operations implemented by a precision clock adapter.
  *
- * The four base clock operations are mandatory. Scheduled-output operations
- * are optional and may be omitted when the clock has no output provider.
+ * The four base clock operations are mandatory. Scheduled output and input
+ * capture are independent optional extensions.
  * Callers must provide a valid initialized clock and valid arguments to the
  * base operations.
  */
@@ -73,6 +76,17 @@ struct precision_clock_api {
 	/** Query scheduled-output channel status and validate @p channel. */
 	int (*output_get_status)(const struct precision_clock *precision_clk, uint32_t channel,
 				 struct precision_clock_output_status *status);
+	/** Query capabilities of all capture channels. */
+	int (*capture_get_caps)(const struct precision_clock *precision_clk,
+				struct precision_clock_capture_caps *caps);
+	/** Start input capture as described by @ref precision_clock_capture_start. */
+	int (*capture_start)(const struct precision_clock *precision_clk, uint32_t channel,
+			     const struct precision_clock_capture_config *config);
+	/** Validate the input channel and synchronously stop capture. */
+	int (*capture_stop)(const struct precision_clock *precision_clk, uint32_t channel);
+	/** Validate the input channel and copy the latest sample without consuming it. */
+	int (*capture_get_latest)(const struct precision_clock *precision_clk, uint32_t channel,
+				  struct precision_clock_capture_sample *sample);
 };
 
 /** Protocol-neutral precision clock instance. */

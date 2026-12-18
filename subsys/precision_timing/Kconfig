@@ -67,6 +67,15 @@ config PRECISION_TIMING_PI_OUTPUT_LIMIT_PPM
 
 	  0 disables the limit.
 
+config PRECISION_CLOCK_CAPTURE
+	bool "Precision clock input capture [EXPERIMENTAL]"
+	select EXPERIMENTAL
+	help
+	  Capture hardware timestamps of external edges, including PPS, in the
+	  owning precision clock's timescale. Read the latest sample or receive
+	  each sample in an interrupt callback on supported channels. No PTP
+	  protocol, scheduled output or PPS output service is required.
+
 config PRECISION_CLOCK_OUTPUT
 	bool "Scheduled precision clock output [EXPERIMENTAL]"
 	select EXPERIMENTAL

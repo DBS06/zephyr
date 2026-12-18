@@ -94,6 +94,68 @@ The PTP servo scales its gains by the time since its previous update when
 which the PTP servo steps the clock and, while locked, rejects a sample. Before
 the servo locks, it also steps offsets above a fixed 100 ms.
 
+Input capture and PPS reception
+*******************************
+
+:kconfig:option:`CONFIG_PRECISION_CLOCK_CAPTURE` enables experimental hardware
+timestamping of external edges. A PPS input is just a stream of such edges.
+Capture does not need scheduled output, the output-only
+:kconfig:option:`CONFIG_PRECISION_CLOCK_PPS` service, a worker thread or a
+synchronization protocol. It neither steers the clock nor indicates lock.
+
+:c:func:`precision_clock_capture_get_caps` returns a zero-based, immutable
+channel table owned by the provider for the initialized clock's lifetime.
+Each channel advertises a timestamp resolution, supported edges and modes,
+and optional capabilities. Select exactly one edge and one mode, without
+capability bits. For example, to poll a rising-edge PPS input on channel 0:
+
+.. code-block:: c
+
+   #include <zephyr/precision_timing/precision_clock_capture.h>
+
+   int start_pps_input(const struct precision_clock *clk)
+   {
+           const struct precision_clock_capture_config config = {
+                   .flags = PRECISION_CLOCK_CAPTURE_RISING_EDGE |
+                            PRECISION_CLOCK_CAPTURE_CONTINUOUS,
+           };
+
+           return precision_clock_capture_start(clk, 0, &config);
+   }
+
+After a successful start, :c:func:`precision_clock_capture_get_latest` copies
+the latest sample without consuming it. It returns ``-ENODATA`` before the
+first valid edge or after stop. ``timestamp_ns`` is the hardware latch time in
+the owning clock's timescale, not the interrupt or read time. It can go
+backwards when the clock is stepped. The PTP adapter forwards PHC timestamps
+without UTC conversion. ``sequence`` starts at one per session and wraps
+modulo 2^32, including zero. A slow reader can skip publications. This is not
+capture loss: ``lost_count`` starts at zero and is a saturating lower bound
+on known misses, including one per coalesced overrun indication. Without
+``PRECISION_CLOCK_CAPTURE_CAP_LOSS_DETECTION`` hardware losses are unknown.
+
+To process every frame, choose a channel with ``PRECISION_CLOCK_CAPTURE_CAP_ISR``
+and supply a callback. It runs synchronously in interrupt context in publication
+order per channel, possibly before start returns. The sample is borrowed for
+the call. Keep the callback short and nonblocking. Zero-latency delivery is
+only indicated by ``PRECISION_CLOCK_CAPTURE_CAP_ZERO_LATENCY``, which implies
+ISR delivery and forbids kernel services. All four capture operations are
+thread-only; an ordinary ISR receives ``-EWOULDBLOCK``. Never call them from
+a zero-latency ISR.
+
+The :c:struct:`precision_clock_capture_provider` arbitrates shared hardware
+across adapters, including reserved channels and scheduled outputs. Conflicts
+return ``-EBUSY``. Only a successful start copies the configuration and grants
+ownership. Ownership is per device, direction and channel, not per thread or
+adapter; callers must coordinate. Single-shot capture disarms on the first
+valid sample but retains it and the channel until stopped.
+
+Only the successful starter may call :c:func:`precision_clock_capture_stop`
+on an owned input. Stop is idempotent on idle inputs and never stops output.
+Success discards pending events, drains callbacks and releases the session.
+After a failure retain the callback context and retry stop. Neither stop nor
+reading the latest sample depends on a fresh capability query.
+
 Scheduled clock output
 **********************
 
@@ -355,6 +417,10 @@ API reference
 .. doxygengroup:: precision_time
 
 .. doxygengroup:: precision_clock
+
+.. doxygengroup:: precision_clock_capture
+
+.. doxygengroup:: precision_clock_capture_provider
 
 .. doxygengroup:: precision_clock_output
 

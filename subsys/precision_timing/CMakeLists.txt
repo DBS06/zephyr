@@ -15,6 +15,10 @@ zephyr_library_sources(
 # precision timing clock abstraction.
 zephyr_library_sources_ifdef(CONFIG_PTP_CLOCK precision_clock_ptp.c)
 
+zephyr_library_sources_ifdef(CONFIG_PRECISION_CLOCK_CAPTURE
+  precision_clock_capture.c
+)
+
 zephyr_library_sources_ifdef(CONFIG_PRECISION_CLOCK_OUTPUT
   precision_clock_output.c
 )

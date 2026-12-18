@@ -17,7 +17,7 @@
  * @brief Interfaces for Precision Time Protocol (PTP) clocks.
  * @defgroup ptp_clock_interface PTP Clock
  * @since 1.13
- * @version 1.1.0
+ * @version 1.2.0
  * @ingroup io_interfaces
  * @{
  */
@@ -51,6 +51,7 @@ extern "C" {
  */
 
 /** @cond INTERNAL_HIDDEN */
+struct precision_clock_capture_provider;
 struct precision_clock_output_provider;
 /** @endcond */
 
@@ -129,6 +130,13 @@ __subsystem struct ptp_clock_driver_api {
 	 * header or runtime support.
 	 */
 	const struct precision_clock_output_provider *output;
+	/**
+	 * @driver_ops_optional Hardware input capture provider extension.
+	 *
+	 * The precision clock adapter forwards @ref precision_clock_capture_provider
+	 * operations in the PHC's timescale. Leave null when unsupported.
+	 */
+	const struct precision_clock_capture_provider *capture;
 };
 
 /**

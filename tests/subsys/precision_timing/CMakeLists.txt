@@ -8,7 +8,9 @@ find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 project(precision_timing)
 
 target_sources(app PRIVATE
+  src/clock_capture.c
   src/clock_output.c
   src/main.c
+  src/ptp_clock_capture.c
   src/ptp_clock_output.c
 )
