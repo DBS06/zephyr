@@ -1178,6 +1178,26 @@ ZTEST(ptp_clock_wakeup, test_synchronize_hard_steps_large_offset_and_resets_dela
 		      "servo reset should use nominal rate");
 }
 
+ZTEST(ptp_clock_wakeup, test_forward_step_discards_old_sync_before_delay_response)
+{
+	const uint64_t before = 4750ULL * NSEC_PER_MSEC;
+	const uint64_t after = 5100ULL * NSEC_PER_MSEC;
+	const uint64_t delay = 100;
+
+	fake_ptp_clock_time.second = 4;
+	fake_ptp_clock_time.nanosecond = 750 * NSEC_PER_MSEC;
+	ptp_clk.current_ds.mean_delay = (ptp_timeinterval)delay << 16;
+	ptp_clock_synchronize(before, after - delay, true);
+	zassert_equal(fake_ptp_clock_last_set_time.second, 5);
+	zassert_equal(fake_ptp_clock_last_set_time.nanosecond, 100 * NSEC_PER_MSEC);
+
+	/* A Delay_Resp from the new epoch must wait for a fresh Sync pair. */
+	ptp_clock_delay(after, after + delay);
+	zassert_equal(ptp_clk.current_ds.mean_delay, 0);
+	zassert_equal(ptp_clk.timestamp.t3, 0);
+	zassert_equal(fake_ptp_clock_rate_adjust_calls, 1);
+}
+
 ZTEST(ptp_clock_wakeup, test_synchronize_stops_when_hard_step_phc_read_fails)
 {
 	ptp_clk.phc = DEVICE_GET(fake_phc);
