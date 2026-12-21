@@ -185,10 +185,14 @@ static int ptp_clock_nxp_enet_qos_init(const struct device *dev)
 		LOG_ERR("Failed to get PTP clock");
 		return ret;
 	}
+	if (clk_rate <= PTP_CLOCK_NXP_ENET_QOS_PTPCLK_HZ) {
+		LOG_ERR("PTP reference clock %u Hz must exceed %u Hz", clk_rate,
+			PTP_CLOCK_NXP_ENET_QOS_PTPCLK_HZ);
+		return -ERANGE;
+	}
 
 	data->ref_clk_hz = clk_rate;
 	LOG_INF("PTP reference clock %u Hz", data->ref_clk_hz);
-	__ASSERT(data->ref_clk_hz != 0, "Failed to get PTP clock");
 
 	data->nominal_addend =
 		(uint32_t)((double)(1ULL << 32) * (double)PTP_CLOCK_NXP_ENET_QOS_PTPCLK_HZ /
