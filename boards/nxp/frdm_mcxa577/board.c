@@ -341,7 +341,7 @@ void board_early_init_hook(void)
 #if DT_NODE_HAS_STATUS_OKAY(DT_NODELABEL(enet))
 	CLOCK_AttachClk(kNONE_to_ENETRMII);
 	CLOCK_EnableClock(kCLOCK_GateENET0);
-#if defined(CONFIG_PTP_CLOCK_DWC_MAC)
+#if defined(CONFIG_PTP_CLOCK_NXP_ENET_QOS) || defined(CONFIG_PTP_CLOCK_DWC_MAC)
 	/* Attach PLL1 (200 MHz) to the ENET QoS PTP reference clock. */
 	CLOCK_AttachClk(kPll1Clk_to_ENETPTPREF);
 	CLOCK_SetClockDiv(kCLOCK_DivE1588, 1u);
